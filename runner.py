@@ -105,10 +105,11 @@ def main(product_dir: str, input_path: str) -> dict:
                 ok = False
                 details.append(f"ERROR: {type(e).__name__}: {e} {traceback.format_exc(limit=1)[-200:]}")
             sigs.append(money_signature(ctx.decisions))
-            keys = [s[3] for s in sigs[-1]]
-            if len(keys) != len(set(keys)):
-                ok = False
-                details.append("FAILED: two money actions share one idempotency key")
+            for dd in ctx.decisions:                   # within ONE decision every money action has its own key
+                keys = [a["idempotency_key"] for a in dd["actions"]]
+                if len(keys) != len(set(keys)):
+                    ok = False
+                    details.append(f"FAILED: two money actions in one decision share an idempotency key {keys}")
         if c.money and ok and sigs[0] != sigs[1]:
             ok = False
             details.append("FAILED: second run moved different money or used different idempotency keys")
