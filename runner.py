@@ -82,6 +82,16 @@ def money_signature(decisions: list[dict]) -> list:
 def main(product_dir: str, input_path: str) -> dict:
     inp = json.loads(Path(input_path).read_text())
     checks = load_checks()
+    sb = inp.get("sandbox") or {}
+    if sb.get("exec"):
+        # checks are loaded: lock this process out of the checks (and everything but the product copy and Python)
+        # BEFORE any product code is imported, so product code run by a check can never read the checks
+        spec = importlib.util.spec_from_file_location("sandbox_exec", sb["exec"])
+        se = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(se)
+        se.restrict(sb.get("ro", []), sb.get("rw", []))
+    elif sb.get("required"):
+        raise SystemExit("runner: sandbox required but not given")
     rules = inp.get("rules") or []
     coverage = {r["id"]: [c.id for c in checks if re.search(c.about, r["text"], re.I)] for r in rules}
     wanted = sorted({cid for ids in coverage.values() for cid in ids})
