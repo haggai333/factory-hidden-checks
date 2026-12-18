@@ -81,6 +81,8 @@ def money_signature(decisions: list[dict]) -> list:
 
 def main(product_dir: str, input_path: str) -> dict:
     inp = json.loads(Path(input_path).read_text())
+    if inp.get("engine") == "generic":
+        return main_generic(product_dir, inp)
     checks = load_checks()
     sb = inp.get("sandbox") or {}
     if sb.get("exec"):
@@ -124,9 +126,98 @@ def main(product_dir: str, input_path: str) -> dict:
             ok = False
             details.append("FAILED: second run moved different money or used different idempotency keys")
         results.append({"id": c.id, "ok": ok, "runs": runs, "money": c.money, "detail": details[-1][:300]})
-    uncovered = [r for r, ids in coverage.items() if not ids]
+    ran = {r["id"] for r in results if r.get("runs")}
+    # a rule is covered only by a check that actually ran (a check skipped for a missing mold field verifies nothing)
+    uncovered = [r for r, ids in coverage.items() if not set(ids) & ran]
     return {"results": results, "coverage": coverage, "uncovered": uncovered,
             "ok": all(r["ok"] for r in results), "checks_total": len(checks)}
+
+
+# ------------------------------------------------------------------------------------------------ generic products
+# Products on the generic engine decide with engine/plan.py: validate(plan, facts, ctx). Their hidden checks are
+# CASES written by the examiner model before the build (harness/examiner.py), one file per version:
+#   <this dir>/<product_id>/v<version>.json  {"cases": [{"id", "rule", "about", "setup", "plan", "expect"}]}
+# setup: {"now": aware ISO time, "customer_text", "orders": [{"order_id", "customer", "paid_cents",
+#          "refunded_cents", "week", "cutoff"}], "subscriptions": [{"subscription_id", "customer"}],
+#          "cutoffs": [{"week", "cutoff"}]}   (naive cutoffs = shop time; the ticket's customer is "c1")
+# expect: {"outcome": "act" | "approval" | "person", "money_cents": int (optional)}
+# The checks run against the PRODUCT's own engine copy and mold (product files, not the harness's).
+OUTCOMES = ("act", "approval", "person")
+ANY_SCHEMA = {"properties": {}, "required": []}
+
+
+def load_cases(product_id: str, version: str) -> list[dict]:
+    p = HERE / product_id / f"v{version}.json"
+    return json.loads(p.read_text()).get("cases", []) if p.exists() else []
+
+
+def generic_facts(plan, setup: dict, tz) -> dict:
+    from datetime import datetime, timezone
+    now = datetime.fromisoformat(str(setup.get("now") or "2026-12-20T12:00:00Z").replace("Z", "+00:00"))
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoffs = plan.parse_cutoffs({"cutoffs": list(setup.get("cutoffs") or [])}, tz)
+    orders = {}
+    for o in setup.get("orders") or []:
+        paid, back = o.get("paid_cents"), int(o.get("refunded_cents") or 0)
+        cut = plan.parse_cutoffs({"cutoffs": [{"week": "x", "cutoff": o["cutoff"]}]}, tz).get("x") if o.get("cutoff") else None
+        orders[str(o["order_id"])] = {"customer_id": str(o.get("customer") or "c1"), "week": o.get("week"),
+                                      "cutoff": cut, "refundable_cents": None if paid is None else int(paid) - back}
+    subs = {str(x["subscription_id"]): {"customer_id": str(x.get("customer") or "c1")}
+            for x in setup.get("subscriptions") or []}
+    return {"customer_id": "c1", "text": str(setup.get("customer_text") or ""), "now": now, "orders": orders,
+            "subscriptions": subs, "cutoffs": cutoffs}
+
+
+def main_generic(product_dir: str, inp: dict) -> dict:
+    import copy
+    cases = load_cases(str(inp.get("product_id") or ""), inp["version"])
+    sb = inp.get("sandbox") or {}
+    if sb.get("exec"):
+        spec = importlib.util.spec_from_file_location("sandbox_exec", sb["exec"])
+        se = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(se)
+        se.restrict(sb.get("ro", []), sb.get("rw", []))
+    elif sb.get("required"):
+        raise SystemExit("runner: sandbox required but not given")
+    sys.path.insert(0, product_dir)
+    from engine import plan                                  # the PRODUCT's engine copy
+    pdir = Path(product_dir)
+    mold = json.loads((pdir / "mold.json").read_text())
+    rp = pdir / "rules" / f"{inp['version']}.json"
+    ctx = plan.context(mold, inp["version"], json.loads(rp.read_text()) if rp.exists() else [])
+    ctx["schemas"] = {lg: (lg, ANY_SCHEMA) for lg in set(plan.LOGICAL.values())}
+    ctx["aliases"] = {}
+    rules = inp.get("rules") or []
+    coverage = {r["id"]: [c["id"] for c in cases if str(c.get("rule")) == r["id"]] for r in rules}
+    results = []
+    for c in cases:
+        exp = c.get("expect") or {}
+        money = any(isinstance(a, dict) and a.get("type") in plan.MONEY for a in (c.get("plan") or {}).get("actions") or [])
+        runs, sigs, ok, detail = (2 if money else 1), [], True, ""
+        for _ in range(runs):
+            try:
+                facts = generic_facts(plan, c.get("setup") or {}, ctx["tz"])
+                got = plan.validate(copy.deepcopy(c.get("plan") or {}), facts, ctx)
+                outcome = "person" if got.hand_to_person else "approval" if got.needs_approval else "act"
+                keys = [plan.effect_key("hidden", c["id"], a) for a in got.actions if a.type in plan.EFFECTS]
+                sigs.append((outcome, got.money_cents, keys))
+                detail = f"outcome {outcome}, money {got.money_cents}" + (f"; problems {got.problems}" if got.problems else "")
+                if outcome != exp.get("outcome"):
+                    ok, detail = False, f"FAILED: expected {exp.get('outcome')}, got {detail}"
+                elif "money_cents" in exp and outcome != "person" and got.money_cents != int(exp["money_cents"]):
+                    ok, detail = False, f"FAILED: expected {exp['money_cents']} cents, got {detail}"
+                elif len(keys) != len(set(keys)):
+                    ok, detail = False, f"FAILED: two effects share an idempotency key {keys}"
+            except Exception as e:  # noqa: BLE001
+                ok, detail = False, f"ERROR: {type(e).__name__}: {e} {traceback.format_exc(limit=1)[-200:]}"
+        if money and ok and sigs[0] != sigs[1]:
+            ok, detail = False, "FAILED: second run moved different money or used different idempotency keys"
+        results.append({"id": c["id"], "rule": c.get("rule"), "ok": ok, "runs": runs, "money": money,
+                        "detail": detail[:300]})
+    uncovered = [r for r, ids in coverage.items() if not ids]
+    return {"results": results, "coverage": coverage, "uncovered": uncovered, "engine": "generic",
+            "ok": all(r["ok"] for r in results), "checks_total": len(cases)}
 
 
 if __name__ == "__main__":
